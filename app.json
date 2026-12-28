@@ -9,7 +9,14 @@
     "userInterfaceStyle": "dark",
     "newArchEnabled": true,
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "KHAN AI uses the microphone so you can talk to it.",
+        "NSSpeechRecognitionUsageDescription": "KHAN AI transcribes your speech so it can answer you."
+      }
+    },
+    "android": {
+      "permissions": ["RECORD_AUDIO", "INTERNET"]
     },
     "web": {
       "bundler": "metro",
@@ -19,7 +26,14 @@
     "plugins": [
       "expo-router",
       "expo-font",
-      "expo-web-browser"
+      "expo-web-browser",
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "KHAN AI uses the microphone so you can talk to it.",
+          "speechRecognitionPermission": "KHAN AI transcribes your speech so it can answer you."
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true
