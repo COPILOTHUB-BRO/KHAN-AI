@@ -1,3 +1,15 @@
+"use client";
+
+/**
+ * The KHAN AI web console store.
+ *
+ * A single React context that owns the connection to the core, the live event
+ * feed, the action timeline, the chat thread, memory, timers and the shared
+ * room. Every screen of the website reads from here.
+ *
+ * Ported from the Expo client (khan-ai/lib/store.tsx) to the web: the voice
+ * pipeline now uses the browser speech APIs instead of expo-speech.
+ */
 import React, {
   createContext,
   useCallback,
@@ -7,13 +19,20 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Platform } from "react-native";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as Speech from "expo-speech";
 
-import { core, loadBaseUrl, probe, setBaseUrl, subscribeEvents } from "./api";
-import { clearLocalKey, getLocalKey, setLocalKey } from "./credentials";
-import { PROVIDERS, directChat, directTest } from "./llm";
+import { core, loadBaseUrl, probe, setBaseUrl, subscribeEvents } from "./core";
+import { clearLocalKey, getLocalKey, listLocalKeys, maskKey, setLocalKey } from "./credentials";
+import {
+  CAPABILITY_HINTS,
+  PROVIDERS,
+  directChatStream,
+  directTest,
+  humanizeResult,
+  type ProviderSpec,
+} from "./llm";
+import { detectLang, langLabel, type Lang } from "./persona";
+import { guestKey, room as roomApi } from "./room";
+import { speakWithBrowser, startStt, stopSpeaking as stopBrowserSpeaking } from "./speech";
 import type {
   ActiveBrain,
   AgentCard,
@@ -29,6 +48,8 @@ import type {
   OrbState,
   PlanStep,
   ProviderCard,
+  RoomMessage,
+  RoomPresence,
   TimerRow,
   TimelineEntry,
   VoiceStatus,
@@ -82,16 +103,10 @@ interface CoreContextValue {
   addMemory: (content: string, category: string) => Promise<void>;
   deleteMemory: (id: number) => Promise<void>;
   searchMemories: (query: string) => Promise<MemoryRow[]>;
-  analyzeFailures: () => Promise<void>;
-  adoptImprovement: (id: number) => Promise<void>;
-  speak: (text: string) => Promise<void>;
-  stopSpeaking: () => void;
-  startListening: (onText: (text: string) => void) => Promise<boolean>;
-  setSpeechEnabled: (value: boolean) => void;
-  setHandsFree: (value: boolean) => void;
   chat: (message: string) => Promise<ChatReply>;
   chatMessages: ChatMessage[];
   chatBusy: boolean;
+  lastLang: Lang;
   clearChat: () => void;
   capabilities: CapabilityGroup[];
   capabilitiesLoading: boolean;
@@ -100,6 +115,21 @@ interface CoreContextValue {
   refreshTimers: () => Promise<void>;
   createTimer: (label: string, seconds: number) => Promise<void>;
   cancelTimer: (id: string) => Promise<void>;
+  speak: (text: string) => Promise<void>;
+  stopSpeaking: () => void;
+  startListening: (onText: (text: string) => void) => Promise<boolean>;
+  stopListening: () => void;
+  setSpeechEnabled: (value: boolean) => void;
+  setHandsFree: (value: boolean) => void;
+  // live room
+  roomMessages: RoomMessage[];
+  roomPresence: RoomPresence | null;
+  roomBusy: boolean;
+  roomName: string;
+  guestName: string;
+  setGuestName: (name: string) => void;
+  loadRoom: () => Promise<void>;
+  sendRoomMessage: (text: string) => Promise<void>;
 }
 
 const CoreContext = createContext<CoreContextValue | null>(null);
@@ -107,8 +137,68 @@ const CoreContext = createContext<CoreContextValue | null>(null);
 const nowTime = () =>
   new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-/** One-line summary of tool arguments for the pilot timeline. */
-const summarizeArgs = (args: any): string | undefined => {
+/**
+ * Make sure the user never sees the internal agent protocol.
+ *
+ * Some providers echo `{"thought": ..., "final": ...}` back as the reply.
+ * Only the human sentence is shown.
+ */
+const cleanReply = (text: string): string => {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed.startsWith("{")) return trimmed;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object") return trimmed;
+    for (const key of ["final", "answer", "reply", "text", "content"]) {
+      const value = (parsed as Record<string, unknown>)[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  } catch {
+    /* not JSON after all */
+  }
+  return trimmed;
+};
+
+/**
+ * Pick the provider to talk to directly from the browser.
+ *
+ * The provider is chosen from the operator's settings, but any provider with a
+ * key bound in the local vault is usable - so a bound key always wins over the
+ * SIM CORE, even when no core is running.
+ */
+export interface ActiveProvider {
+  provider: ProviderSpec;
+  apiKey: string;
+  model: string;
+}
+
+export const resolveProvider = (
+  settings: Record<string, any>,
+  preferred?: string,
+): ActiveProvider | null => {
+  const wanted = String(preferred ?? settings?.llm_provider ?? "").trim();
+  const ordered = [
+    ...PROVIDERS.filter((p) => p.id === wanted),
+    ...PROVIDERS.filter((p) => p.id !== wanted),
+  ];
+  for (const spec of ordered) {
+    const apiKey = getLocalKey(spec.keyName);
+    if (!apiKey) continue;
+    // A custom endpoint needs its own base URL before it can be used.
+    const baseUrl =
+      spec.id === "custom"
+        ? String(settings?.custom_base_url ?? "").trim().replace(/\/+$/, "")
+        : spec.baseUrl;
+    if (!baseUrl) continue;
+    const provider = { ...spec, baseUrl };
+    const model =
+      String(settings?.[provider.modelKey] ?? "").trim() || provider.defaultModel;
+    return { provider, apiKey, model };
+  }
+  return null;
+};
+
+/** One-line summary of tool arguments for the pilot timeline. */const summarizeArgs = (args: any): string | undefined => {
   if (!args || typeof args !== "object") return undefined;
   const parts = Object.entries(args)
     .filter(([, v]) => v !== undefined && v !== null && v !== "")
@@ -130,6 +220,25 @@ const summarizeResult = (result: any): string | undefined => {
   }
   const keys = Object.keys(result).filter((k) => k !== "ok" && k !== "risk");
   return keys.length ? keys.slice(0, 5).join(", ") : undefined;
+};
+
+const readStoredChat = (): ChatMessage[] => {
+  try {
+    const raw = globalThis.localStorage?.getItem(CHAT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const writeStoredChat = (messages: ChatMessage[]) => {
+  try {
+    globalThis.localStorage?.setItem(CHAT_KEY, JSON.stringify(messages.slice(-60)));
+  } catch {
+    /* storage unavailable */
+  }
 };
 
 export function CoreProvider({ children }: { children: React.ReactNode }) {
@@ -157,9 +266,10 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<OrbState>("idle");
   const [finalAnswer, setFinalAnswer] = useState("");
   const [busy, setBusy] = useState(false);
-  const [speechEnabled, setSpeechEnabled] = useState(true);
+  const [speechEnabled, setSpeechEnabledState] = useState(true);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatBusy, setChatBusy] = useState(false);
+  const [lastLang, setLastLang] = useState<Lang>("english");
   const [capabilities, setCapabilities] = useState<CapabilityGroup[]>([]);
   const [capabilitiesLoading, setCapabilitiesLoading] = useState(false);
   const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
@@ -172,30 +282,32 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
   const [handsFree, setHandsFreeState] = useState(false);
   const [listening, setListening] = useState(false);
   const [lastHeard, setLastHeard] = useState("");
+  const [roomMessages, setRoomMessages] = useState<RoomMessage[]>([]);
+  const [roomPresence, setRoomPresence] = useState<RoomPresence | null>(null);
+  const [roomBusy, setRoomBusy] = useState(false);
+  const [roomName, setRoomName] = useState("Lobby");
+  const [guestName, setGuestNameState] = useState("Guest");
   const logId = useRef(0);
   const chatId = useRef(0);
   const timelineId = useRef(0);
-  const speechRef = useRef<{ pause?: () => void; stop?: () => void } | null>(null);
+  const speechRef = useRef<HTMLAudioElement | null>(null);
+  const sttSessionRef = useRef<{ stop: () => void } | null>(null);
   const speechEnabledRef = useRef(speechEnabled);
   const handsFreeRef = useRef(handsFree);
   const speakRef = useRef<((text: string) => Promise<void>) | null>(null);
   const refreshTimersRef = useRef<(() => Promise<void>) | null>(null);
+  const wakeWordRef = useRef("khan");
+  const settingsRef = useRef<Record<string, any>>({});
 
   const log = useCallback((kind: string, text: string, tone: LogTone = "info") => {
     setLogs((prev) =>
-      [
-        { id: `l${logId.current++}`, kind, text, time: nowTime(), tone },
-        ...prev,
-      ].slice(0, 200),
+      [{ id: `l${logId.current++}`, kind, text, time: nowTime(), tone }, ...prev].slice(0, 200),
     );
   }, []);
 
   const pushTimeline = useCallback((entry: Omit<TimelineEntry, "id" | "time">) => {
     setTimeline((prev) =>
-      [
-        { ...entry, id: `t${timelineId.current++}`, time: nowTime() },
-        ...prev,
-      ].slice(0, 120),
+      [{ ...entry, id: `t${timelineId.current++}`, time: nowTime() }, ...prev].slice(0, 120),
     );
   }, []);
 
@@ -204,6 +316,7 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setHandsFree = useCallback((value: boolean) => {
+    handsFreeRef.current = value;
     setHandsFreeState(value);
   }, []);
 
@@ -224,12 +337,30 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
     setMemories(mem);
     setApprovals(appr);
     setSettings(cfg);
+    settingsRef.current = cfg;
     setProviders(prov);
     setBrain(act);
     setKeys(kys);
     setVoice(voiceStatus);
+    // The local vault is the browser's own copy - surface it so the operator
+    // can see which keys this device can use even when no core is running.
+    const local = listLocalKeys();
+    if (local.length) {
+      const merged = kys.map((k) => {
+        const hit = local.find((l) => l.name === k.name);
+        if (!hit) return k;
+        return {
+          ...k,
+          configured: true,
+          masked: maskKey(hit.value),
+          source: `${k.source || "core"}+browser`,
+        };
+      });
+      setKeys(merged);
+    }
     setMode(core.mode());
     setBackendUp(core.mode() === "remote");
+    wakeWordRef.current = String(cfg?.wake_word ?? "khan");
   }, []);
 
   useEffect(() => {
@@ -239,8 +370,9 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
       await probe();
       setMode(core.mode());
       setBackendUp(core.mode() === "remote");
+      setChatMessages(readStoredChat());
       if (core.mode() === "sim") {
-        log("core", "KHAN AI core not reachable - SIM CORE is answering locally", "warn");
+        log("core", "KHAN AI core not reachable - SIM CORE is answering in the browser", "warn");
       }
       await refresh();
     })();
@@ -298,7 +430,7 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
               title: `${payload.agent?.toUpperCase?.() ?? "AGENT"} · step ${payload.index}/${payload.total}`,
               detail:
                 payload.status === "failed"
-                  ? payload.output ?? payload.instruction
+                  ? (payload.output ?? payload.instruction)
                   : payload.instruction,
               tone: payload.status === "failed" ? "error" : "success",
             });
@@ -317,7 +449,7 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
           const r = payload.result ?? {};
           log(
             "tool",
-            `${payload.tool}: ${r.ok === false ? r.error ?? "failed" : "ok"}`,
+            `${payload.tool}: ${r.ok === false ? (r.error ?? "failed") : "ok"}`,
             r.ok === false ? "error" : "success",
           );
           pushTimeline({
@@ -338,18 +470,44 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
             tone: "warn",
           });
           break;
-        case "task_complete":
-          setFinalAnswer(payload.summary ?? "");
+        case "task_complete": {
+          const rawSummary = String(payload.summary ?? "");
           setState("idle");
           log("done", "Task completed", "success");
           pushTimeline({
             kind: "result",
             title: "Task complete",
-            detail: payload.summary?.slice(0, 240),
+            detail: rawSummary.slice(0, 240),
             tone: "success",
           });
           void refresh();
+          // Turn the raw trace into a human sentence when a provider is bound.
+          const active = resolveProvider(settingsRef.current);
+          if (active) {
+            const trace = String(payload.trace ?? rawSummary ?? "");
+            humanizeResult(
+              active.apiKey,
+              active.provider,
+              active.model,
+              String(payload.request ?? ""),
+              trace,
+              detectLang(String(payload.request ?? "")),
+            )
+              .then((human) => {
+                setFinalAnswer(human);
+                pushTimeline({
+                  kind: "result",
+                  title: "Result",
+                  detail: human,
+                  tone: "success",
+                });
+              })
+              .catch(() => setFinalAnswer(rawSummary));
+          } else {
+            setFinalAnswer(rawSummary);
+          }
           break;
+        }
         case "task_cancelled":
           setFinalAnswer("");
           setState("idle");
@@ -374,6 +532,15 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
           }
           void refreshTimersRef.current?.();
           break;
+        case "room_message": {
+          const incoming = payload as RoomMessage;
+          if (!incoming?.id) break;
+          setRoomMessages((prev) => {
+            if (prev.some((m) => m.id === incoming.id)) return prev;
+            return [...prev, incoming].slice(-80);
+          });
+          break;
+        }
         case "task_failed":
           setState("error");
           log("error", `Task failed: ${payload.error}`, "error");
@@ -484,19 +651,12 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
   /** Stop whatever KHAN AI is saying right now (barge-in). */
   const stopSpeaking = useCallback(() => {
     try {
-      const audio = speechRef.current as any;
-      if (audio && typeof audio.pause === "function") {
-        audio.pause();
-        speechRef.current = null;
-      }
+      speechRef.current?.pause();
+      speechRef.current = null;
     } catch {
       /* ignore */
     }
-    try {
-      Speech.stop();
-    } catch {
-      /* ignore */
-    }
+    stopBrowserSpeaking();
     setState((s) => (s === "speaking" ? "idle" : s));
   }, []);
 
@@ -576,10 +736,14 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
 
   const saveKey = useCallback(
     async (name: string, value: string) => {
+      const trimmed = value.trim();
       try {
-        await core.setKey(name, value);
-        await setLocalKey(name, value);
-        log("uplink", `${name} key stored on this device`, "success");
+        // The local vault is what lets the browser talk to the provider
+        // directly - the core keeps its own copy for backend runs.
+        if (trimmed) setLocalKey(name, trimmed);
+        else clearLocalKey(name);
+        await core.setKey(name, trimmed);
+        log("uplink", `${name} key stored for this browser`, "success");
         await refresh();
       } catch (err) {
         log("error", `Could not store ${name}: ${String(err)}`, "error");
@@ -591,8 +755,8 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
   const clearKey = useCallback(
     async (name: string) => {
       try {
+        clearLocalKey(name);
         await core.clearKey(name);
-        await clearLocalKey(name);
         log("uplink", `${name} key removed`, "warn");
         await refresh();
       } catch (err) {
@@ -605,6 +769,15 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
   const testKey = useCallback(
     async (name: string) => {
       try {
+        // Provider keys are tested against the real provider, from here.
+        const spec = PROVIDERS.find((p) => p.keyName === name);
+        if (spec) {
+          const apiKey = getLocalKey(name);
+          if (!apiKey) return { ok: false, message: "No key bound in this browser" };
+          const model =
+            String(settings?.[spec.modelKey] ?? "").trim() || spec.defaultModel;
+          return await directTest(spec, apiKey, model);
+        }
         if (name === "elevenlabs_api_key") {
           const res: any = await core.voiceTest("elevenlabs");
           return {
@@ -621,57 +794,53 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
               : String(res.error ?? "failed"),
           };
         }
-
-        // NVIDIA and the [OI]-compatible providers are tested against the
-        // provider itself so the check is real even without a local core.
-        const spec = PROVIDERS.find((p) => p.keyName === name);
-        if (spec) {
-          const localKey = await getLocalKey(name);
-          if (localKey) {
-            const model = String(settings[spec.modelKey] ?? spec.defaultModel);
-            const res = await directTest(spec, localKey, model);
-            if (res.ok) return res;
-          }
-          if (name === "nvidia_api_key") {
-            const res: any = await core.nvidiaTest();
-            return {
-              ok: Boolean(res.ok),
-              message: res.ok ? `ONLINE - ${res.model}` : String(res.error ?? "failed"),
-            };
-          }
+        if (name === "nvidia_api_key") {
+          const res: any = await core.nvidiaTest();
+          return {
+            ok: Boolean(res.ok),
+            message: res.ok ? `ONLINE - ${res.model}` : String(res.error ?? "failed"),
+          };
         }
-        return { ok: false, message: "Live test is available for NVIDIA, Gemini and ElevenLabs." };
+        const entry = keys.find((k) => k.name === name);
+        return {
+          ok: Boolean(entry?.configured),
+          message: entry?.configured
+            ? "STORED - the core will use it on the next request"
+            : "No key bound yet",
+        };
       } catch (err) {
         return { ok: false, message: String(err) };
       }
     },
-    [settings],
+    [keys, settings],
   );
 
   const addMemory = useCallback(
     async (content: string, category: string) => {
       try {
         await core.memoryCreate(content, category);
-        log("memory", "Memory stored", "success");
-        await refresh();
+        const mem = await core.memories();
+        setMemories(mem);
+        log("memory", `Stored memory in ${category}`, "success");
       } catch (err) {
         log("error", String(err), "error");
       }
     },
-    [log, refresh],
+    [log],
   );
 
   const deleteMemory = useCallback(
     async (id: number) => {
       try {
         await core.memoryDelete(id);
+        const mem = await core.memories();
+        setMemories(mem);
         log("memory", "Memory deleted", "warn");
-        await refresh();
       } catch (err) {
         log("error", String(err), "error");
       }
     },
-    [log, refresh],
+    [log],
   );
 
   const searchMemories = useCallback(async (query: string) => {
@@ -682,191 +851,143 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const analyzeFailures = useCallback(async () => {
-    try {
-      await core.analyzeFailures();
-      log("learning", "Failure analysis complete", "success");
-      await refresh();
-    } catch (err) {
-      log("error", String(err), "error");
-    }
-  }, [log, refresh]);
-
-  const adoptImprovement = useCallback(
-    async (id: number) => {
-      try {
-        const res: any = await core.adoptImprovement(id);
-        if (res?.ok === false) log("error", String(res.error ?? "refused"), "error");
-        else log("learning", "Improvement adopted", "success");
-      } catch (err) {
-        log("error", String(err), "error");
-      }
-    },
-    [log],
-  );
-
-  const speak = useCallback(
-    async (text: string) => {
-      if (!speechEnabled || !text) return;
-      const engine = String(settings.tts_engine ?? "edge");
-      const voiceId =
-        engine === "elevenlabs"
-          ? String(settings.elevenlabs_voice_id ?? "")
-          : engine === "gemini"
-            ? String(settings.gemini_voice_id ?? "")
-            : String(settings.edge_voice ?? "");
-      try {
-        const url = await core.tts(text, voiceId, engine);
-        if (url && Platform.OS === "web") {
-          setState("speaking");
-          const audio = new Audio(url);
-          speechRef.current = audio;
-          audio.onended = () => {
-            speechRef.current = null;
-            setState((s) => (s === "speaking" ? "idle" : s));
-          };
-          await audio.play();
-          return;
-        }
-      } catch {
-        /* fall through to the device engine */
-      }
-      try {
-        setState("speaking");
-        await Speech.speak(text, {
-          rate: Number(settings.tts_rate ?? 175) / 175,
-          pitch: 1,
-          onDone: () => setState((s) => (s === "speaking" ? "idle" : s)),
-          onStopped: () => setState((s) => (s === "speaking" ? "idle" : s)),
-        });
-      } catch {
-        setState((s) => (s === "speaking" ? "idle" : s));
-      }
-    },
-    [settings, speechEnabled],
-  );
-
-  const refreshTimers = useCallback(async () => {
-    try {
-      const rows = await core.timers();
-      setTimers(rows);
-    } catch {
-      setTimers([]);
-    }
+  const clearChat = useCallback(() => {
+    setChatMessages([]);
+    writeStoredChat([]);
   }, []);
 
-  const createTimer = useCallback(
-    async (label: string, seconds: number) => {
-      try {
-        await core.createTimer(label, seconds);
-        log("timer", `Reminder set: ${label} (${seconds}s)`, "success");
-        await refreshTimers();
-      } catch (err) {
-        log("error", String(err), "error");
+  const chat = useCallback(
+    async (message: string): Promise<ChatReply> => {
+      const text = message.trim();
+      if (!text) {
+        return { reply: "", provider: "none", model: "none", memoriesUsed: 0 };
       }
-    },
-    [log, refreshTimers],
-  );
-
-  const cancelTimer = useCallback(
-    async (id: string) => {
-      try {
-        await core.cancelTimer(id);
-        log("timer", "Reminder cancelled", "warn");
-        await refreshTimers();
-      } catch (err) {
-        log("error", String(err), "error");
-      }
-    },
-    [log, refreshTimers],
-  );
-
-  // Keep the event handler pointed at the latest speak / timer functions.
-  useEffect(() => {
-    speechEnabledRef.current = speechEnabled;
-    handsFreeRef.current = handsFree;
-    speakRef.current = speak;
-    refreshTimersRef.current = refreshTimers;
-  }, [speechEnabled, handsFree, speak, refreshTimers]);
-
-  const startListening = useCallback(
-    async (onText: (text: string) => void) => {
-      const Ctor: any =
-        Platform.OS === "web"
-          ? (globalThis as any).SpeechRecognition ?? (globalThis as any).webkitSpeechRecognition
-          : null;
-      if (!Ctor) {
-        log("voice", "This device has no speech recognition - bind a cloud key for transcription", "warn");
-        setListening(false);
-        return false;
-      }
-      const recognition = new Ctor();
-      recognition.lang = String(settings.stt_language ?? "en-US");
-      recognition.interimResults = true;
-      recognition.continuous = true;
-      recognition.maxAlternatives = 1;
-
-      const wake = String(settings.wake_word ?? "").trim().toLowerCase();
-      let finalText = "";
-      let handled = false;
-
-      recognition.onresult = (event: any) => {
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          const chunk = event.results[i][0]?.transcript ?? "";
-          if (event.results[i].isFinal) finalText += chunk;
-          else interim += chunk;
-        }
-        const live = (finalText || interim).trim();
-        if (!live) return;
-        setLastHeard(live);
-        if (handled) return;
-
-        // In hands-free mode the wake word is required; in push-to-talk mode
-        // every spoken phrase is a command.
-        const needsWake = handsFreeRef.current && wake.length > 0;
-        if (needsWake && !live.toLowerCase().includes(wake)) return;
-
-        handled = true;
-        finalText = "";
-        onText(live);
-        log("voice", `Heard: ${live}`, "success");
+      const userMessage: ChatMessage = {
+        id: `m${chatId.current++}`,
+        role: "user",
+        text,
+        time: nowTime(),
       };
-      recognition.onerror = (event: any) => {
-        const code = event?.error ?? "unknown";
-        if (code !== "no-speech" && code !== "aborted") {
-          log("error", `Voice error: ${code}`, "error");
+      const next = [...chatMessages, userMessage];
+      setChatMessages(next);
+      writeStoredChat(next);
+      setChatBusy(true);
+      setState("thinking");
+      setLastLang(detectLang(text));
+
+      const history = chatMessages
+        .filter((m) => m.role === "user" || m.role === "assistant")
+        .slice(-12)
+        .map((m) => ({ role: m.role as "user" | "assistant", text: m.text }));
+
+      // 1. A bound provider key: talk to it directly and stream the answer.
+      const active = resolveProvider(settings);
+      if (active) {
+        // The capability list is only needed for "what can you do" style asks,
+        // so it is fetched lazily - never on the hot path of a normal reply.
+        let capList = capabilities;
+        if (!capList.length && CAPABILITY_HINTS.some((h) => text.toLowerCase().includes(h))) {
+          const fetched = await core.capabilities().catch(() => [] as CapabilityGroup[]);
+          capList = fetched;
+          setCapabilities(fetched);
         }
-        if (code === "not-allowed" || code === "service-not-allowed") {
-          setListening(false);
-          log("voice", "Microphone permission was denied", "error");
-        }
-      };
-      recognition.onend = () => {
-        setListening(false);
-        if (handsFreeRef.current) {
-          // Hands-free: keep the microphone open and pick the conversation back up.
-          try {
-            recognition.start();
-            setListening(true);
-          } catch {
-            setListening(false);
+        const replyId = `m${chatId.current++}`;
+        const placeholder: ChatMessage = {
+          id: replyId,
+          role: "assistant",
+          text: "",
+          time: nowTime(),
+          provider: active.provider.id,
+          model: active.model,
+          pending: true,
+        };
+        setChatMessages([...next, placeholder]);
+        writeStoredChat([...next, placeholder]);
+
+        let streamed = "";
+        let lastFlush = 0;
+        const flush = (force = false) => {
+          const now = Date.now();
+          if (!force && now - lastFlush < 48) return;
+          lastFlush = now;
+          const snapshot = streamed;
+          setChatMessages((prev) =>
+            prev.map((m) => (m.id === replyId ? { ...m, text: snapshot } : m)),
+          );
+        };
+        try {
+          for await (const chunk of directChatStream({
+            message: text,
+            history,
+            apiKey: active.apiKey,
+            provider: active.provider,
+            model: active.model,
+            temperature: Number(settings.temperature ?? 0.5),
+            maxTokens: Number(settings.max_tokens ?? 1024),
+            capabilities: capList.map((g) => ({
+              title: g.title,
+              description: g.description,
+              tools: g.tools.map((t) => ({ name: t.name })),
+            })),
+            memories: memories.slice(0, 8).map((m) => ({ content: m.content })),
+            lang: detectLang(text),
+          })) {
+            streamed += chunk;
+            flush();
           }
+          flush(true);
+          const finalText = cleanReply(streamed.trim());
+          const finished: ChatMessage = {
+            ...placeholder,
+            text: finalText,
+            pending: false,
+          };
+          setChatMessages((prev) => {
+            const out = prev.map((m) => (m.id === replyId ? finished : m));
+            writeStoredChat(out);
+            return out;
+          });
+          setState("idle");
+          if (speechEnabledRef.current) void speakRef.current?.(finalText);
+          setChatBusy(false);
+          return {
+            reply: finalText,
+            provider: active.provider.id,
+            model: active.model,
+            memoriesUsed: memories.length,
+          };
+        } catch (err) {
+          log("error", `Direct provider call failed: ${String(err)}`, "warn");
+          setChatMessages((prev) => prev.filter((m) => m.id !== replyId));
         }
-      };
+      }
+
+      // 2. The running core.
       try {
-        recognition.start();
-        setListening(true);
-        setState("listening");
-        log("voice", "Listening through the device speech engine", "info");
-        return true;
+        const res = await core.chat(text);
+        const reply: ChatMessage = {
+          id: `m${chatId.current++}`,
+          role: "assistant",
+          text: cleanReply(res.reply),
+          time: nowTime(),
+          provider: res.provider,
+          model: res.model,
+        };
+        const withReply = [...next, reply];
+        setChatMessages(withReply);
+        writeStoredChat(withReply);
+        setState("idle");
+        if (speechEnabledRef.current) void speakRef.current?.(reply.text);
+        return res;
       } catch (err) {
-        log("error", `Could not start recognition: ${String(err)}`, "error");
-        setListening(false);
-        return false;
+        setState("error");
+        log("error", String(err), "error");
+        return { reply: "", provider: "error", model: "none", memoriesUsed: 0 };
+      } finally {
+        setChatBusy(false);
       }
     },
-    [log, settings.stt_language, settings.wake_word],
+    [chatMessages, capabilities, log, memories, settings],
   );
 
   const loadCapabilities = useCallback(async () => {
@@ -881,33 +1002,6 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const clearChat = useCallback(() => {
-    setChatMessages([]);
-    void AsyncStorage.setItem(CHAT_KEY, "[]").catch(() => undefined);
-  }, []);
-
-  // Restore the last conversation so the assistant keeps its thread.
-  useEffect(() => {
-    (async () => {
-      try {
-        const raw = await AsyncStorage.getItem(CHAT_KEY);
-        if (!raw) return;
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length) {
-          setChatMessages(parsed.slice(-60));
-        }
-      } catch {
-        /* no stored conversation */
-      }
-    })();
-  }, []);
-
-  // Persist the conversation whenever it changes.
-  useEffect(() => {
-    if (!chatMessages.length) return;
-    AsyncStorage.setItem(CHAT_KEY, JSON.stringify(chatMessages.slice(-60))).catch(() => undefined);
-  }, [chatMessages]);
-
   const conversationOpeners = useCallback(async () => {
     try {
       return await core.conversationOpeners();
@@ -916,110 +1010,166 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  /**
-   * Talk to KHAN AI like a person.
-   *
-   * Order of preference:
-   *  1. the KHAN AI core (/api/chat) - it has the full persona and memory;
-   *  2. the provider directly with the key bound on this device;
-   *  3. SIM CORE, which answers honestly from the deterministic rules.
-   */
-  const chat = useCallback(
-    async (message: string): Promise<ChatReply> => {
-      const text = message.trim();
-      if (!text || chatBusy) {
-        return { reply: "", provider: "", model: "", memoriesUsed: 0 };
+  const refreshTimers = useCallback(async () => {
+    try {
+      const rows = await core.timers();
+      setTimers(rows);
+    } catch {
+      /* keep the last known list */
+    }
+  }, []);
+
+  const createTimer = useCallback(
+    async (label: string, seconds: number) => {
+      try {
+        await core.createTimer(label, seconds);
+        await refreshTimers();
+        log("timer", `Reminder set: ${label} (${seconds}s)`, "success");
+      } catch (err) {
+        log("error", String(err), "error");
       }
-      setChatBusy(true);
-      const stamp = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      setChatMessages((prev) => [
-        ...prev,
-        { id: `u${chatId.current++}`, role: "user", text, time: stamp() },
-      ]);
-
-      const history = chatMessages
-        .filter((m) => !m.pending)
-        .map((m) => ({ role: m.role, text: m.text }));
-
-      let reply: ChatReply | null = null;
-      let failure = "";
-
-      if (core.mode() === "remote") {
-        try {
-          reply = await core.chat(text);
-        } catch (err) {
-          failure = String(err);
-        }
-      }
-
-      // The core is offline (or its chat failed) - talk to the provider
-      // directly with the key that is bound on this device.
-      const needsDirect = !reply || reply.provider === "offline-fallback";
-      if (needsDirect) {
-        const providerId = String(settings.llm_provider ?? "nvidia");
-        const spec = PROVIDERS.find((p) => p.id === providerId) ?? PROVIDERS[0];
-        const apiKey = await getLocalKey(spec.keyName);
-        if (apiKey) {
-          try {
-            const groups = await core.capabilities();
-            const mems = memories.slice(0, 5).map((m) => ({ content: m.content }));
-            reply = await directChat({
-              message: text,
-              history,
-              apiKey,
-              provider: spec,
-              model: String(settings[spec.modelKey] ?? spec.defaultModel),
-              temperature: Number(settings.temperature ?? 0.3),
-              maxTokens: Number(settings.max_tokens ?? 2048),
-              capabilities: groups.map((g) => ({
-                title: g.title,
-                description: g.description,
-                tools: g.tools.map((t) => ({ name: t.name })),
-              })),
-              memories: mems,
-            });
-          } catch (err) {
-            failure = String(err);
-          }
-        }
-      }
-
-      if (!reply) {
-        reply = await core.chat(text).catch(() => null);
-      }
-
-      const finalReply: ChatReply = reply ?? {
-        reply: "",
-        provider: "offline-fallback",
-        model: "rules-v1",
-        memoriesUsed: 0,
-      };
-
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          id: `a${chatId.current++}`,
-          role: "assistant",
-          text: finalReply.reply || "Koi reply nahi mila. Dobara try karein.",
-          time: stamp(),
-          provider: finalReply.provider,
-          model: finalReply.model,
-        },
-      ]);
-      setChatBusy(false);
-      if (speechEnabled && finalReply.reply) {
-        void speak(finalReply.reply);
-      }
-      return finalReply;
     },
-    [chatBusy, chatMessages, memories, settings, speak, speechEnabled],
+    [log, refreshTimers],
   );
 
-  const threat = useMemo(() => {
-    if (state === "error" || logs.some((l) => l.tone === "error")) return "ELEVATED" as const;
-    if (approvals.length > 0 || state === "executing") return "ACTIVE" as const;
-    return "NOMINAL" as const;
-  }, [state, logs, approvals.length]);
+  const cancelTimer = useCallback(
+    async (id: string) => {
+      try {
+        await core.cancelTimer(id);
+        await refreshTimers();
+        log("timer", "Reminder cancelled", "warn");
+      } catch (err) {
+        log("error", String(err), "error");
+      }
+    },
+    [log, refreshTimers],
+  );
+
+  const speak = useCallback(async (text: string) => {
+    if (!text) return;
+    setState("speaking");
+    const url = await core.tts(text).catch(() => null);
+    if (url) {
+      try {
+        const audio = new Audio(url);
+        speechRef.current = audio;
+        audio.onended = () => setState("idle");
+        audio.onerror = () => {
+          speakWithBrowser(text);
+          setState("idle");
+        };
+        await audio.play();
+        return;
+      } catch {
+        /* fall through to the browser engine */
+      }
+    }
+    speakWithBrowser(text);
+    setTimeout(() => setState((s) => (s === "speaking" ? "idle" : s)), 1200);
+  }, []);
+
+  useEffect(() => {
+    speakRef.current = speak;
+  }, [speak]);
+
+  useEffect(() => {
+    refreshTimersRef.current = refreshTimers;
+  }, [refreshTimers]);
+
+  const stopListening = useCallback(() => {
+    sttSessionRef.current?.stop();
+    sttSessionRef.current = null;
+    setListening(false);
+  }, []);
+
+  const startListening = useCallback(
+    async (onText: (text: string) => void) => {
+      stopListening();
+      const session = startStt(
+        (text) => {
+          setLastHeard(text);
+          onText(text);
+        },
+        {
+          lang: String(settings.stt_language ?? "en-US"),
+          continuous: handsFreeRef.current,
+          wakeWord: handsFreeRef.current ? wakeWordRef.current : "",
+        },
+      );
+      if (!session) {
+        log("voice", "This browser has no speech recognition - use the keyboard instead", "warn");
+        return false;
+      }
+      sttSessionRef.current = session;
+      setListening(true);
+      return true;
+    },
+    [log, settings.stt_language, stopListening],
+  );
+
+  const setSpeechEnabled = useCallback((value: boolean) => {
+    speechEnabledRef.current = value;
+    setSpeechEnabledState(value);
+    if (!value) stopBrowserSpeaking();
+  }, []);
+
+  // --------------------------------------------------------------- room
+
+  const loadRoom = useCallback(async () => {
+    try {
+      const presence = await roomApi.join(roomName, guestKey());
+      setRoomPresence(presence);
+      const messages = await roomApi.messages(roomName, 60);
+      setRoomMessages(messages);
+    } catch {
+      setRoomPresence(null);
+    }
+  }, [roomName]);
+
+  const sendRoomMessage = useCallback(
+    async (text: string) => {
+      const value = text.trim();
+      if (!value || roomBusy) return;
+      setRoomBusy(true);
+      try {
+        const res = await roomApi.send(roomName, guestName || "Guest", value, guestKey());
+        if (res) {
+          setRoomMessages((prev) => {
+            const known = new Set(prev.map((m) => m.id));
+            const add = [res.message, res.reply].filter((m) => !known.has(m.id));
+            return [...prev, ...add].slice(-80);
+          });
+        } else {
+          log("room", "The room needs a running KHAN AI core", "warn");
+        }
+      } catch (err) {
+        log("error", String(err), "error");
+      } finally {
+        setRoomBusy(false);
+      }
+    },
+    [guestName, log, roomBusy, roomName],
+  );
+
+  const setGuestName = useCallback((name: string) => {
+    setGuestNameState(name);
+  }, []);
+
+  // keep presence alive while the room is open
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void roomApi.join(roomName, guestKey()).then((p) => {
+        if (p) setRoomPresence(p);
+      });
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [roomName]);
+
+  const threat: "NOMINAL" | "ACTIVE" | "ELEVATED" = approvals.length
+    ? "ELEVATED"
+    : busy
+      ? "ACTIVE"
+      : "NOMINAL";
 
   const value = useMemo<CoreContextValue>(
     () => ({
@@ -1050,7 +1200,7 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
       timers,
       taskRegistry,
       handsFree,
-      wakeWord: String(settings.wake_word ?? "khan"),
+      wakeWord: wakeWordRef.current,
       listening,
       lastHeard,
       log,
@@ -1068,16 +1218,10 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
       addMemory,
       deleteMemory,
       searchMemories,
-      analyzeFailures,
-      adoptImprovement,
-      speak,
-      stopSpeaking,
-      startListening,
-      setSpeechEnabled,
-      setHandsFree,
       chat,
       chatMessages,
       chatBusy,
+      lastLang,
       clearChat,
       capabilities,
       capabilitiesLoading,
@@ -1086,11 +1230,24 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
       refreshTimers,
       createTimer,
       cancelTimer,
+      speak,
+      stopSpeaking,
+      startListening,
+      stopListening,
+      setSpeechEnabled,
+      setHandsFree,
+      roomMessages,
+      roomPresence,
+      roomBusy,
+      roomName,
+      guestName,
+      setGuestName,
+      loadRoom,
+      sendRoomMessage,
     }),
     [
       mode,
       assistantMode,
-      setAssistantMode,
       baseUrl,
       backendUp,
       system,
@@ -1132,16 +1289,10 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
       addMemory,
       deleteMemory,
       searchMemories,
-      analyzeFailures,
-      adoptImprovement,
-      speak,
-      stopSpeaking,
-      startListening,
-      setSpeechEnabled,
-      setHandsFree,
       chat,
       chatMessages,
       chatBusy,
+      lastLang,
       clearChat,
       capabilities,
       capabilitiesLoading,
@@ -1150,6 +1301,20 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
       refreshTimers,
       createTimer,
       cancelTimer,
+      speak,
+      stopSpeaking,
+      startListening,
+      stopListening,
+      setSpeechEnabled,
+      setHandsFree,
+      roomMessages,
+      roomPresence,
+      roomBusy,
+      roomName,
+      guestName,
+      setGuestName,
+      loadRoom,
+      sendRoomMessage,
     ],
   );
 
@@ -1158,6 +1323,6 @@ export function CoreProvider({ children }: { children: React.ReactNode }) {
 
 export function useCore() {
   const ctx = useContext(CoreContext);
-  if (!ctx) throw new Error("useCore must be used inside CoreProvider");
+  if (!ctx) throw new Error("useCore must be used inside <CoreProvider>");
   return ctx;
 }

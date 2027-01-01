@@ -1,37 +1,48 @@
-import React from "react";
-import {
-  ActivityIndicator,
-  Pressable,
-  StyleProp,
-  StyleSheet,
-  Text,
-  TextInput,
-  TextStyle,
-  View,
-  ViewStyle,
-} from "react-native";
+"use client";
 
-import { colors, mono, toneColor } from "@/constants/theme";
+import * as React from "react";
+import { Loader2 } from "lucide-react";
+
+import { cn } from "@/lib/utils";
+
+export type Tone = "muted" | "ok" | "warn" | "err" | "cyan";
+
+export const TONE_CLASS: Record<Tone, string> = {
+  muted: "text-[#8b9bb0] border-white/[0.09] bg-white/[0.04]",
+  ok: "text-[#34d399] border-[#34d399]/30 bg-[#34d399]/[0.08]",
+  warn: "text-[#fbbf24] border-[#fbbf24]/30 bg-[#fbbf24]/[0.08]",
+  err: "text-[#f87171] border-[#f87171]/30 bg-[#f87171]/[0.08]",
+  cyan: "text-[#22d3ee] border-[#22d3ee]/30 bg-[#22d3ee]/[0.08]",
+};
 
 export function Panel({
   title,
   right,
   children,
-  style,
+  className,
 }: {
-  title: string;
+  title?: string;
   right?: React.ReactNode;
   children: React.ReactNode;
-  style?: StyleProp<ViewStyle>;
+  className?: string;
 }) {
   return (
-    <View style={[styles.panel, style]}>
-      <View style={styles.panelHead}>
-        <Text style={styles.panelTitle}>{title.toUpperCase()}</Text>
-        {right}
-      </View>
-      <View style={styles.panelBody}>{children}</View>
-    </View>
+    <section
+      className={cn(
+        "overflow-hidden rounded-2xl border border-white/[0.07] bg-white/[0.025] backdrop-blur-xl",
+        className,
+      )}
+    >
+      {title ? (
+        <header className="flex items-center justify-between gap-3 border-b border-white/[0.06] px-4 py-2.5">
+          <h2 className="text-[11px] font-bold uppercase tracking-[0.18em] text-[#22d3ee]">
+            {title}
+          </h2>
+          {right ? <div className="text-[10px] text-[#6b7c93]">{right}</div> : null}
+        </header>
+      ) : null}
+      <div className="p-4">{children}</div>
+    </section>
   );
 }
 
@@ -41,34 +52,36 @@ export function Chip({
   icon,
   onPress,
   small,
+  className,
 }: {
   label: string;
-  tone?: "muted" | "ok" | "warn" | "err" | "cyan";
+  tone?: Tone;
   icon?: React.ReactNode;
   onPress?: () => void;
   small?: boolean;
+  className?: string;
 }) {
-  const palette: Record<string, string> = {
-    muted: colors.muted,
-    ok: colors.ok,
-    warn: colors.warn,
-    err: colors.err,
-    cyan: colors.cyan,
-  };
-  const color = palette[tone] ?? colors.muted;
   const content = (
-    <View
-      style={[
-        styles.chip,
-        small && styles.chipSmall,
-        { borderColor: `${color}55`, backgroundColor: `${color}14` },
-      ]}
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded-full border font-semibold uppercase tracking-[0.12em] whitespace-nowrap",
+        small ? "px-2 py-0.5 text-[9px]" : "px-2.5 py-1 text-[10px]",
+        TONE_CLASS[tone],
+        className,
+      )}
     >
       {icon}
-      <Text style={[styles.chipText, { color }]}>{label}</Text>
-    </View>
+      {label}
+    </span>
   );
-  return onPress ? <Pressable onPress={onPress}>{content}</Pressable> : content;
+  if (onPress) {
+    return (
+      <button type="button" onClick={onPress} className="cursor-pointer">
+        {content}
+      </button>
+    );
+  }
+  return content;
 }
 
 export function Btn({
@@ -78,118 +91,143 @@ export function Btn({
   disabled,
   icon,
   small,
-  style,
+  className,
+  type = "button",
 }: {
-  label: string;
+  label?: string;
   onPress?: () => void;
   kind?: "ghost" | "primary" | "danger";
   disabled?: boolean;
   icon?: React.ReactNode;
   small?: boolean;
-  style?: StyleProp<ViewStyle>;
+  className?: string;
+  type?: "button" | "submit";
 }) {
-  const bg =
-    kind === "primary" ? colors.cyan : kind === "danger" ? `${colors.err}22` : "rgba(255,255,255,0.04)";
-  const fg = kind === "primary" ? "#041018" : kind === "danger" ? colors.err : colors.text;
+  const base =
+    "inline-flex items-center justify-center gap-2 rounded-xl border font-semibold tracking-wide transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-40";
+  const sizes = small ? "px-3 py-1.5 text-[11px]" : "px-4 py-2.5 text-[12px]";
+  const kinds = {
+    primary:
+      "border-[#22d3ee] bg-[#22d3ee] text-[#041018] hover:bg-[#67e8f9] hover:shadow-[0_0_24px_rgba(34,211,238,0.35)]",
+    danger:
+      "border-[#f87171]/30 bg-[#f87171]/[0.08] text-[#f87171] hover:bg-[#f87171]/[0.16]",
+    ghost:
+      "border-white/[0.09] bg-white/[0.04] text-[#dbe7f3] hover:border-[#22d3ee]/35 hover:bg-[#22d3ee]/[0.08] hover:text-[#22d3ee]",
+  }[kind];
+
   return (
-    <Pressable
-      onPress={onPress}
+    <button
+      type={type}
+      onClick={onPress}
       disabled={disabled}
-      style={({ pressed }) => [
-        styles.btn,
-        small && styles.btnSmall,
-        { backgroundColor: bg, borderColor: kind === "primary" ? colors.cyan : `${fg}44` },
-        disabled && { opacity: 0.4 },
-        pressed && !disabled && { opacity: 0.75 },
-        style,
-      ]}
+      className={cn(base, sizes, kinds, className)}
     >
       {icon}
-      <Text style={[styles.btnText, { color: fg }]}>{label}</Text>
-    </Pressable>
+      {label}
+    </button>
   );
 }
 
-export function Tag({ label, tone = "muted" }: { label: string; tone?: "muted" | "ok" | "warn" | "err" | "cyan" }) {
-  const palette: Record<string, string> = {
-    muted: colors.muted,
-    ok: colors.ok,
-    warn: colors.warn,
-    err: colors.err,
-    cyan: colors.cyan,
-  };
-  const color = palette[tone] ?? colors.muted;
+export function Tag({ label, tone = "muted" }: { label: string; tone?: Tone }) {
   return (
-    <View style={[styles.tag, { borderColor: `${color}44`, backgroundColor: `${color}12` }]}>
-      <Text style={[styles.tagText, { color }]}>{label}</Text>
-    </View>
+    <span
+      className={cn(
+        "rounded-md border px-1.5 py-0.5 text-[10px] tracking-[0.08em]",
+        TONE_CLASS[tone],
+      )}
+    >
+      {label}
+    </span>
   );
 }
 
 export function StatusPill({ ok, label }: { ok: boolean; label: string }) {
-  const color = ok ? colors.ok : colors.err;
   return (
-    <View style={[styles.pill, { borderColor: `${color}55`, backgroundColor: `${color}14` }]}>
-      <Text style={[styles.pillText, { color }]}>{label}</Text>
-    </View>
+    <span
+      className={cn(
+        "rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-[0.12em]",
+        ok ? "border-[#34d399]/50 bg-[#34d399]/10 text-[#34d399]" : "border-[#f87171]/50 bg-[#f87171]/10 text-[#f87171]",
+      )}
+    >
+      {label}
+    </span>
   );
 }
 
 export function Gauge({ label, value, suffix = "%" }: { label: string; value: number; suffix?: string }) {
   const pct = Math.max(0, Math.min(100, Number(value) || 0));
-  const color = pct > 85 ? colors.err : pct > 60 ? colors.warn : colors.ok;
+  const color = pct > 85 ? "#f87171" : pct > 60 ? "#fbbf24" : "#34d399";
   return (
-    <View style={styles.gauge}>
-      <View style={styles.gaugeTop}>
-        <Text style={styles.gaugeLabel}>{label}</Text>
-        <Text style={[styles.gaugeValue, { color }]}>
+    <div className="mb-3">
+      <div className="mb-1 flex items-center justify-between">
+        <span className="text-[10px] tracking-[0.16em] text-[#6b7c93]">{label}</span>
+        <span className="text-[11px] font-bold" style={{ color }}>
           {pct.toFixed(0)}
           {suffix}
-        </Text>
-      </View>
-      <View style={styles.gaugeTrack}>
-        <View style={[styles.gaugeFill, { width: `${pct}%`, backgroundColor: color }]} />
-      </View>
-    </View>
+        </span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
+        <div
+          className="h-full rounded-full transition-all duration-500"
+          style={{ width: `${pct}%`, backgroundColor: color }}
+        />
+      </div>
+    </div>
   );
 }
 
 export function Field({
   label,
   value,
-  onChangeText,
+  onChange,
   placeholder,
   secure,
   multiline,
-  keyboardType,
-  autoCapitalize,
-  style,
+  type = "text",
+  className,
+  autoFocus,
 }: {
   label?: string;
   value: string;
-  onChangeText: (text: string) => void;
+  onChange: (text: string) => void;
   placeholder?: string;
   secure?: boolean;
   multiline?: boolean;
-  keyboardType?: "default" | "numeric" | "url";
-  autoCapitalize?: "none" | "sentences";
-  style?: StyleProp<TextStyle>;
+  type?: string;
+  className?: string;
+  autoFocus?: boolean;
 }) {
+  const shared = cn(
+    "w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2.5 text-[13px] text-[#dbe7f3] outline-none placeholder:text-[#4d5c70] focus:border-[#22d3ee]/50",
+    className,
+  );
   return (
-    <View style={styles.fieldWrap}>
-      {label ? <Text style={styles.fieldLabel}>{label.toUpperCase()}</Text> : null}
-      <TextInput
-        value={value}
-        onChangeText={onChangeText}
-        placeholder={placeholder}
-        placeholderTextColor={colors.muted}
-        secureTextEntry={secure}
-        multiline={multiline}
-        keyboardType={keyboardType}
-        autoCapitalize={autoCapitalize}
-        style={[styles.input, multiline && styles.inputMultiline, style]}
-      />
-    </View>
+    <label className="mb-3 block">
+      {label ? (
+        <span className="mb-1.5 block text-[10px] uppercase tracking-[0.16em] text-[#6b7c93]">
+          {label}
+        </span>
+      ) : null}
+      {multiline ? (
+        <textarea
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          autoFocus={autoFocus}
+          rows={3}
+          className={cn(shared, "resize-none")}
+        />
+      ) : (
+        <input
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={placeholder}
+          type={secure ? "password" : type}
+          autoFocus={autoFocus}
+          className={shared}
+        />
+      )}
+    </label>
   );
 }
 
@@ -203,20 +241,24 @@ export function Segmented({
   onChange: (id: string) => void;
 }) {
   return (
-    <View style={styles.segmented}>
+    <div className="flex rounded-xl border border-white/[0.08] bg-white/[0.03] p-1">
       {options.map((option) => {
         const active = option.id === value;
         return (
-          <Pressable
+          <button
             key={option.id}
-            onPress={() => onChange(option.id)}
-            style={[styles.segment, active && styles.segmentActive]}
+            type="button"
+            onClick={() => onChange(option.id)}
+            className={cn(
+              "flex-1 rounded-lg px-3 py-1.5 text-[11px] font-semibold tracking-wide transition-colors",
+              active ? "bg-[#22d3ee]/15 text-[#22d3ee]" : "text-[#6b7c93] hover:text-[#dbe7f3]",
+            )}
           >
-            <Text style={[styles.segmentText, active && { color: colors.cyan }]}>{option.label}</Text>
-          </Pressable>
+            {option.label}
+          </button>
         );
       })}
-    </View>
+    </div>
   );
 }
 
@@ -230,169 +272,105 @@ export function ToggleRow({
   onChange: (next: boolean) => void;
 }) {
   return (
-    <Pressable style={styles.toggleRow} onPress={() => onChange(!value)}>
-      <View style={[styles.toggleBox, value && { borderColor: colors.cyan, backgroundColor: `${colors.cyan}22` }]}>
-        {value ? <Text style={styles.toggleMark}>✓</Text> : null}
-      </View>
-      <Text style={styles.toggleLabel}>{label}</Text>
-    </Pressable>
+    <button
+      type="button"
+      onClick={() => onChange(!value)}
+      className="flex w-full items-center gap-2.5 py-1.5 text-left"
+    >
+      <span
+        className={cn(
+          "flex h-5 w-5 shrink-0 items-center justify-center rounded-md border text-[11px] font-black",
+          value
+            ? "border-[#22d3ee] bg-[#22d3ee]/20 text-[#22d3ee]"
+            : "border-white/20 text-transparent",
+        )}
+      >
+        ✓
+      </span>
+      <span className="text-[12px] text-[#dbe7f3]">{label}</span>
+    </button>
   );
 }
 
 export function Empty({ text }: { text: string }) {
   return (
-    <View style={styles.empty}>
-      <ActivityIndicator color={colors.muted} size="small" />
-      <Text style={styles.emptyText}>{text}</Text>
-    </View>
+    <div className="flex flex-col items-center gap-2 py-6 text-center">
+      <Loader2 className="size-4 animate-spin text-[#6b7c93]" />
+      <p className="text-[12px] text-[#6b7c93]">{text}</p>
+    </div>
   );
 }
 
-export function Mono({ children, style }: { children: React.ReactNode; style?: StyleProp<TextStyle> }) {
-  return <Text style={[styles.mono, style]}>{children}</Text>;
+export function Mono({ children, className }: { children: React.ReactNode; className?: string }) {
+  return (
+    <code className={cn("font-mono text-[11px] leading-relaxed text-[#dbe7f3]", className)}>
+      {children}
+    </code>
+  );
 }
 
 export function LogRow({
   kind,
   text,
   time,
-  tone,
+  tone = "info",
 }: {
   kind: string;
   text: string;
   time: string;
-  tone?: string;
+  tone?: "info" | "success" | "error" | "warn";
 }) {
+  const color =
+    tone === "success"
+      ? "#34d399"
+      : tone === "error"
+        ? "#f87171"
+        : tone === "warn"
+          ? "#fbbf24"
+          : "#22d3ee";
   return (
-    <View style={styles.logRow}>
-      <Text style={styles.logTime}>{time}</Text>
-      <Text style={[styles.logKind, { color: toneColor(tone) }]}>{kind.toUpperCase()}</Text>
-      <Text style={styles.logText}>{text}</Text>
-    </View>
+    <div className="flex items-start gap-2 border-b border-white/[0.04] py-1.5 last:border-0">
+      <span className="w-[58px] shrink-0 font-mono text-[9.5px] text-[#4d5c70]">{time}</span>
+      <span
+        className="w-[52px] shrink-0 text-[9px] font-bold uppercase tracking-[0.1em]"
+        style={{ color }}
+      >
+        {kind}
+      </span>
+      <span className="flex-1 text-[11.5px] leading-relaxed text-[#dbe7f3]">{text}</span>
+    </div>
   );
 }
 
-const styles = StyleSheet.create({
-  panel: {
-    backgroundColor: colors.panel,
-    borderColor: colors.brd,
-    borderWidth: 1,
-    borderRadius: 14,
-    marginBottom: 12,
-    overflow: "hidden",
-  },
-  panelHead: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(34,211,238,0.10)",
-    backgroundColor: "rgba(34,211,238,0.04)",
-  },
-  panelTitle: {
-    color: colors.cyan,
-    fontSize: 11,
-    letterSpacing: 1.6,
-    fontWeight: "700",
-  },
-  panelBody: { padding: 12 },
-  chip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  chipSmall: { paddingHorizontal: 7, paddingVertical: 3 },
-  chipText: { fontSize: 10, letterSpacing: 1.1, fontWeight: "600" },
-  btn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    borderRadius: 10,
-    borderWidth: 1,
-  },
-  btnSmall: { paddingHorizontal: 10, paddingVertical: 6 },
-  btnText: { fontSize: 12, fontWeight: "700", letterSpacing: 0.6 },
-  tag: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 6,
-    borderWidth: 1,
-  },
-  tagText: { fontSize: 10, letterSpacing: 0.8 },
-  pill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  pillText: { fontSize: 10, letterSpacing: 1, fontWeight: "700" },
-  gauge: { marginBottom: 10 },
-  gaugeTop: { flexDirection: "row", justifyContent: "space-between", marginBottom: 4 },
-  gaugeLabel: { color: colors.muted, fontSize: 11, letterSpacing: 1.2 },
-  gaugeValue: { fontSize: 12, fontWeight: "700" },
-  gaugeTrack: {
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: "rgba(255,255,255,0.06)",
-    overflow: "hidden",
-  },
-  gaugeFill: { height: "100%", borderRadius: 3 },
-  fieldWrap: { marginBottom: 10 },
-  fieldLabel: { color: colors.muted, fontSize: 10, letterSpacing: 1.3, marginBottom: 5 },
-  input: {
-    backgroundColor: "rgba(255,255,255,0.04)",
-    borderColor: "rgba(255,255,255,0.10)",
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    color: colors.text,
-    fontSize: 13,
-  },
-  inputMultiline: { minHeight: 84, textAlignVertical: "top" },
-  segmented: {
-    flexDirection: "row",
-    backgroundColor: "rgba(255,255,255,0.03)",
-    borderRadius: 10,
-    padding: 3,
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.08)",
-  },
-  segment: { flex: 1, paddingVertical: 7, borderRadius: 8, alignItems: "center" },
-  segmentActive: { backgroundColor: "rgba(34,211,238,0.14)" },
-  segmentText: { color: colors.muted, fontSize: 11, letterSpacing: 0.8, fontWeight: "600" },
-  toggleRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 7 },
-  toggleBox: {
-    width: 20,
-    height: 20,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.2)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  toggleMark: { color: colors.cyan, fontSize: 12, fontWeight: "900" },
-  toggleLabel: { color: colors.text, fontSize: 12, flex: 1 },
-  empty: { alignItems: "center", gap: 8, paddingVertical: 18 },
-  emptyText: { color: colors.muted, fontSize: 12 },
-  mono: { fontFamily: mono, color: colors.text, fontSize: 11 },
-  logRow: {
-    flexDirection: "row",
-    gap: 8,
-    paddingVertical: 5,
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(255,255,255,0.04)",
-  },
-  logTime: { color: colors.muted, fontSize: 10, fontFamily: mono, width: 62 },
-  logKind: { fontSize: 9, letterSpacing: 0.8, width: 52, fontWeight: "700" },
-  logText: { color: colors.text, fontSize: 11, flex: 1 },
-});
+export function TimelineRow({
+  title,
+  detail,
+  time,
+  tone = "info",
+}: {
+  title: string;
+  detail?: string;
+  time: string;
+  tone?: "info" | "success" | "error" | "warn";
+}) {
+  const color =
+    tone === "success"
+      ? "#34d399"
+      : tone === "error"
+        ? "#f87171"
+        : tone === "warn"
+          ? "#fbbf24"
+          : "#22d3ee";
+  return (
+    <div className="flex items-start gap-2.5 border-b border-white/[0.04] py-2 last:border-0">
+      <span className="mt-1.5 size-[7px] shrink-0 rounded-full" style={{ backgroundColor: color }} />
+      <div className="min-w-0 flex-1">
+        <p className="text-[11.5px] font-semibold tracking-wide text-[#dbe7f3]">{title}</p>
+        {detail ? (
+          <p className="mt-0.5 line-clamp-3 text-[10.5px] leading-relaxed text-[#6b7c93]">{detail}</p>
+        ) : null}
+      </div>
+      <span className="shrink-0 font-mono text-[9.5px] text-[#4d5c70]">{time}</span>
+    </div>
+  );
+}

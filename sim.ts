@@ -1,14 +1,16 @@
 /**
  * SIM CORE
  *
- * A local, deterministic stand-in for the KHAN AI backend that is used when
- * the FastAPI core (http://127.0.0.1:8000) cannot be reached. It implements
+ * A deterministic, in-browser stand-in for the KHAN AI backend. It implements
  * the same REST surface as `khanai/server.py` and mirrors the rule based
- * planner of `khanai/llm/offline.py`, so the interface stays usable and every
- * result is clearly labelled as coming from the simulator - never from an LLM.
+ * planner of `khanai/llm/offline.py`, so the website stays fully usable when
+ * no core is reachable - and every result is clearly labelled as coming from
+ * the simulator, never from a language model.
+ *
+ * Ported from the Expo client (khan-ai/lib/sim.ts) to the web: the only
+ * meaningful change is that state lives in localStorage instead of
+ * AsyncStorage.
  */
-import AsyncStorage from "@react-native-async-storage/async-storage";
-
 import type {
   ActiveBrain,
   AgentCard,
@@ -19,8 +21,16 @@ import type {
   MemoryRow,
   PlanStep,
   ProviderCard,
+  TimerRow,
   VoiceStatus,
 } from "./types";
+import {
+  conversationalReply,
+  detectIntent,
+  detectLang,
+  humanizeSimResult,
+  type Lang,
+} from "./persona";
 
 const STORE_KEY = "khan.sim.v1";
 
@@ -40,6 +50,7 @@ const DEFAULT_SETTINGS: Record<string, unknown> = {
   nvidia_model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
   ollama_model: "llama3.1",
   custom_model: "gpt-4o-mini",
+  custom_base_url: "",
   openai_model: "gpt-4o-mini",
   temperature: 0.3,
   max_tokens: 4096,
@@ -140,7 +151,14 @@ const AGENTS: AgentCard[] = [
     id: "utility",
     title: "Utility Agent",
     description: "Sets timers and reminders, works with the clipboard and reports status.",
-    tools: ["set_timer", "list_timers", "cancel_timer", "clipboard_read", "clipboard_write", "system_status"],
+    tools: [
+      "set_timer",
+      "list_timers",
+      "cancel_timer",
+      "clipboard_read",
+      "clipboard_write",
+      "system_status",
+    ],
   },
   {
     id: "qa",
@@ -206,33 +224,64 @@ const ELEVEN_VOICES = [
 
 const INTENTS: { keywords: string[]; agent: string; instruction: string; goal: string }[] = [
   {
-    keywords: ["cpu", "ram", "memory", "disk", "system status", "system health", "performance", "resources", "battery"],
+    keywords: [
+      "cpu",
+      "ram",
+      "memory",
+      "disk",
+      "system status",
+      "system health",
+      "performance",
+      "resources",
+      "battery",
+    ],
     agent: "monitor",
     instruction: "Collect the current CPU, RAM and disk usage and report the machine health.",
     goal: "CPU, RAM and disk values are returned",
   },
   {
-    keywords: ["research", "search the web", "find out about", "look up", "compare", "news about", "who is", "latest on"],
+    keywords: [
+      "research",
+      "search the web",
+      "find out about",
+      "look up",
+      "compare",
+      "news about",
+      "who is",
+      "latest on",
+    ],
     agent: "research",
-    instruction: "Search the internet for the topic, read the most relevant pages and summarise the findings with sources.",
+    instruction:
+      "Search the internet for the topic, read the most relevant pages and summarise the findings with sources.",
     goal: "search results and a written summary exist",
   },
   {
-    keywords: ["build", "create a website", "make an app", "develop", "scaffold", "generate code", "write a program"],
+    keywords: [
+      "build",
+      "create a website",
+      "make an app",
+      "develop",
+      "scaffold",
+      "generate code",
+      "write a program",
+    ],
     agent: "coding",
-    instruction: "Create the project folder and source files, resolve dependencies, run it and fix any errors.",
+    instruction:
+      "Create the project folder and source files, resolve dependencies, run it and fix any errors.",
     goal: "the project runs and its entry file exists",
   },
   {
     keywords: ["pdf", "word document", "docx", "excel", "xlsx", "spreadsheet", "csv"],
     agent: "file",
-    instruction: "Open the target document, extract the required content and write the requested output file.",
+    instruction:
+      "Open the target document, extract the required content and write the requested output file.",
     goal: "the output document exists with the requested content",
   },
   {
     keywords: ["folder", "file", "rename", "delete", "copy", "organize", "create a directory", "empty"],
     agent: "file",
-    instruction: "Perform the requested file operation and report the exact resulting paths.",
+    instruction:
+      "Perform the requested file operation and report the exact resulting paths.",
     goal: "the file or folder operation completed and the path is confirmed",
   },
   {
@@ -256,7 +305,8 @@ const INTENTS: { keywords: string[]; agent: string; instruction: string; goal: s
   {
     keywords: ["remind me", "reminder", "timer", "in 5 minutes", "in 10 minutes", "alarm"],
     agent: "utility",
-    instruction: "Set a timer for the requested number of seconds and confirm when it will fire.",
+    instruction:
+      "Set a timer for the requested number of seconds and confirm when it will fire.",
     goal: "the timer exists and fires with the right label",
   },
   {
@@ -270,7 +320,10 @@ const INTENTS: { keywords: string[]; agent: string; instruction: string; goal: s
 const TOOL_INTENTS: { keywords: string[]; tool: string }[] = [
   { keywords: ["cpu", "ram", "memory", "disk", "system status", "performance"], tool: "system_status" },
   { keywords: ["search", "research", "look up", "find out", "latest", "news"], tool: "web_search" },
-  { keywords: ["create a folder", "make a folder", "create a directory", "mkdir"], tool: "create_folder" },
+  {
+    keywords: ["create a folder", "make a folder", "create a directory", "mkdir"],
+    tool: "create_folder",
+  },
   { keywords: ["write", "create a file", "save", "make a file"], tool: "write_file" },
   { keywords: ["find", "search for", "locate", "where is"], tool: "search_files" },
   { keywords: ["list", "show me the files", "what is in"], tool: "list_directory" },
@@ -278,6 +331,37 @@ const TOOL_INTENTS: { keywords: string[]; tool: string }[] = [
   { keywords: ["run command", "powershell", "terminal", "shell"], tool: "run_command" },
   { keywords: ["remind me", "reminder", "timer", "alarm"], tool: "set_timer" },
 ];
+
+const SIM_TOOL_DESCRIPTIONS: Record<string, string> = {
+  system_status: "CPU, RAM, disk and process usage of this machine.",
+  read_file: "Read a text file from disk and return its contents.",
+  write_file: "Write text content to a file, creating parent folders as needed.",
+  create_folder: "Create a directory (and parents).",
+  list_directory: "List files and folders in a directory.",
+  search_files: "Search the filesystem for files matching a name fragment.",
+  move_file: "Move or rename a file or folder.",
+  delete_file: "Delete a file or folder. Requires explicit approval.",
+  run_command: "Run a shell / PowerShell command and return stdout and stderr.",
+  open_application: "Launch a desktop application.",
+  close_application: "Close a running application.",
+  web_search: "Search the internet and return result links and page text.",
+  read_webpage: "Fetch a URL and extract the readable page text.",
+  store_memory: "Store a fact in long-term memory.",
+  recall_memories: "Search long-term memory for relevant facts.",
+  screenshot: "Capture a screenshot of the desktop.",
+  read_screen: "Read what is currently visible on screen.",
+  click: "Click at a screen coordinate.",
+  type_text: "Type text into the focused window.",
+  press_key: "Press a key or key combination.",
+  list_windows: "List the open windows on this machine.",
+  focus_window: "Bring a window to the foreground.",
+  convert_file: "Convert a document between formats.",
+  set_timer: "Set a timer or reminder that fires after a number of seconds.",
+  list_timers: "List the timers and reminders that are pending or already fired.",
+  cancel_timer: "Cancel a pending timer or reminder by its id.",
+  clipboard_read: "Read the text currently on the system clipboard.",
+  clipboard_write: "Put text on the system clipboard.",
+};
 
 const matches = (text: string, keywords: string[]) => {
   const lowered = text.toLowerCase();
@@ -309,7 +393,7 @@ let loaded = false;
 export async function simLoad() {
   if (loaded) return state;
   try {
-    const raw = await AsyncStorage.getItem(STORE_KEY);
+    const raw = globalThis.localStorage?.getItem(STORE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as SimState;
       state = {
@@ -327,7 +411,7 @@ export async function simLoad() {
 
 async function simSave() {
   try {
-    await AsyncStorage.setItem(STORE_KEY, JSON.stringify(state));
+    globalThis.localStorage?.setItem(STORE_KEY, JSON.stringify(state));
   } catch {
     /* storage unavailable */
   }
@@ -359,7 +443,7 @@ export function simKeyStatus(): KeyStatus[] {
           ? `${value.slice(0, 4)}...${value.slice(-4)}`
           : "*".repeat(value.length)
         : "",
-      source: "device",
+      source: "browser",
     };
   });
 }
@@ -382,7 +466,11 @@ export function simProviders(): ProviderCard[] {
     { id: "openai", available: Boolean(state.keys.openai_api_key), label: "OpenAI" },
     { id: "elevenlabs", available: Boolean(state.keys.elevenlabs_api_key), label: "ElevenLabs" },
     { id: "ollama", available: false, label: "Ollama (local)" },
-    { id: "custom", available: Boolean(state.keys.custom_api_key), label: "Custom OpenAI-compatible" },
+    {
+      id: "custom",
+      available: Boolean(state.keys.custom_api_key),
+      label: "Custom OpenAI-compatible",
+    },
   ];
 }
 
@@ -409,9 +497,9 @@ export function simSystem() {
   const ram = 34 + Math.round(Math.random() * 38);
   const disk = 52 + Math.round(Math.random() * 22);
   return {
-    platform: "device",
+    platform: "browser",
     release: "sim",
-    hostname: "KHA-CORE-01",
+    hostname: "KHA-CORE-SIM",
     uptime_seconds: Math.round(Date.now() / 1000) % 100000,
     cpu_percent: cpu,
     cpu_count: 4,
@@ -446,7 +534,11 @@ export function simVoiceStatus(): VoiceStatus {
     stt_available: Boolean(state.keys.elevenlabs_api_key || state.keys.gemini_api_key),
     native_stt: false,
     wake_word_supported: true,
-    edge: { configured: true, voice: String(state.settings.edge_voice ?? ""), voices: EDGE_VOICES.length },
+    edge: {
+      configured: true,
+      voice: String(state.settings.edge_voice ?? ""),
+      voices: EDGE_VOICES.length,
+    },
     gemini: {
       configured: Boolean(state.keys.gemini_api_key),
       voice_id: String(state.settings.gemini_voice_id ?? "Kore"),
@@ -463,7 +555,11 @@ export function simVoices(engine: string) {
 }
 
 export function simNvidiaModels() {
-  return { models: NVIDIA_MODELS, selected: String(state.settings.nvidia_model ?? ""), source: "catalogue" };
+  return {
+    models: NVIDIA_MODELS,
+    selected: String(state.settings.nvidia_model ?? ""),
+    source: "catalogue",
+  };
 }
 
 export function simPlan(request: string): { understanding: string; complexity: string; steps: PlanStep[] } {
@@ -515,7 +611,12 @@ function toolResult(tool: string | null, request: string) {
       };
     }
     case "web_search":
-      return { ok: true, query: q ?? request.trim(), results: [], note: "SIM CORE has no network access." };
+      return {
+        ok: true,
+        query: q ?? request.trim(),
+        results: [],
+        note: "SIM CORE has no network access.",
+      };
     case "create_folder":
       return { ok: true, path: p ?? "khanai_output" };
     case "write_file":
@@ -556,6 +657,54 @@ function durationSeconds(text: string): number | null {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+const RISKY_INTENTS = [
+  "delete",
+  "remove",
+  "wipe",
+  "format",
+  "uninstall",
+  "kill process",
+  "shutdown",
+  "rm -rf",
+];
+
+/** Decisions the operator made on SIM CORE approval requests. */
+const approvalDecisions = new Map<number, boolean>();
+
+/**
+ * Ask the operator before a destructive action runs.
+ *
+ * The request goes into the approval queue (and the live event feed) and the
+ * task waits until it is approved or rejected - exactly like the real core.
+ */
+async function requestApproval(taskId: string, request: string): Promise<boolean> {
+  await simLoad();
+  const id = Date.now();
+  const approval: ApprovalRow = {
+    id,
+    action: "execute a destructive action",
+    arguments: { request: request.slice(0, 160) },
+    risk: "high",
+  };
+  state.approvals = [...state.approvals, approval];
+  await simSave();
+  emit("approval_required", { task_id: taskId, approval });
+
+  for (let tick = 0; tick < 200; tick += 1) {
+    if (simIsCancelled(taskId)) return false;
+    const decision = approvalDecisions.get(id);
+    if (decision !== undefined) {
+      approvalDecisions.delete(id);
+      return decision;
+    }
+    await wait(150);
+  }
+  // No answer: the action is not executed.
+  state.approvals = state.approvals.filter((a) => a.id !== id);
+  await simSave();
+  return false;
+}
+
 /**
  * Run a request through the simulated orchestrator: plan -> per step tool
  * calls -> verification -> summary, emitting the same event names the real
@@ -565,8 +714,19 @@ export async function simRunTask(request: string, taskId: string) {
   runningTasks.add(taskId);
   emit("task_started", { task_id: taskId, request });
   const plan = simPlan(request);
-  await wait(420);
+  await wait(210);
   emit("task_planned", { task_id: taskId, plan });
+
+  const risky = RISKY_INTENTS.some((intent) => matches(request, [intent]));
+  if (risky) {
+    const approved = await requestApproval(taskId, request);
+    if (!approved) {
+      emit("task_cancelled", { task_id: taskId, summary: "Rejected by the operator" });
+      runningTasks.delete(taskId);
+      cancelledTasks.delete(taskId);
+      return { ok: false, rejected: true, task_id: taskId };
+    }
+  }
 
   const results: any[] = [];
   for (let i = 0; i < plan.steps.length; i += 1) {
@@ -586,16 +746,16 @@ export async function simRunTask(request: string, taskId: string) {
       goal: step.goal,
       status: "running",
     });
-    await wait(650);
+    await wait(320);
 
     const tool = step.agent === "qa" ? null : pickTool(`${step.instruction} ${request}`);
     if (tool) {
       emit("agent_tool", { task_id: taskId, agent: step.agent, tool, args: {} });
-      await wait(500);
+      await wait(240);
       const result = toolResult(tool, request);
       results.push(result);
       emit("agent_tool_result", { task_id: taskId, tool, result });
-      await wait(350);
+      await wait(170);
     }
 
     emit("task_step", {
@@ -607,22 +767,24 @@ export async function simRunTask(request: string, taskId: string) {
       status: "success",
       output: tool ? `${tool} completed` : "step completed",
     });
-    await wait(250);
+    await wait(120);
   }
 
   const tool = pickTool(request);
   const detail = tool ? toolResult(tool, request) : null;
-  const summary = [
-    "SIM CORE completed the deterministic offline plan for your request.",
-    "",
+  const trace = [
     `Understanding: ${plan.understanding}`,
     `Steps executed: ${plan.steps.length} (${plan.steps.map((s) => s.agent).join(" -> ")})`,
-    detail ? `Tool result:\n${JSON.stringify(detail, null, 2)}` : "No tool was required for this request.",
-    "",
-    "Bind a provider key in Credential Uplink and point the app at a running KHAN AI backend for full LLM planning.",
+    detail ? `Tool result: ${JSON.stringify(detail)}` : "No tool was required for this request.",
   ].join("\n");
+  const summary = humanizeSimResult(
+    request,
+    plan.steps.map((s) => ({ agent: s.agent, instruction: s.instruction })),
+    detail ? [detail] : results,
+    detectLang(request),
+  );
 
-  emit("task_complete", { task_id: taskId, summary });
+  emit("task_complete", { task_id: taskId, summary, trace, request });
   runningTasks.delete(taskId);
   cancelledTasks.delete(taskId);
   return { ok: true, task_id: taskId, final: summary };
@@ -661,38 +823,6 @@ export function simCapabilities(): CapabilityGroup[] {
   }));
 }
 
-const SIM_TOOL_DESCRIPTIONS: Record<string, string> = {
-  system_status: "CPU, RAM, disk and process usage of this machine.",
-  read_file: "Read a text file from disk and return its contents.",
-  write_file: "Write text content to a file, creating parent folders as needed.",
-  create_folder: "Create a directory (and parents).",
-  list_directory: "List files and folders in a directory.",
-  search_files: "Search the filesystem for files matching a name fragment.",
-  move_file: "Move or rename a file or folder.",
-  delete_file: "Delete a file or folder. Requires explicit approval.",
-  run_command: "Run a shell / PowerShell command and return stdout and stderr.",
-  open_application: "Launch a desktop application.",
-  close_application: "Close a running application.",
-  web_search: "Search the internet and return result links and page text.",
-  read_webpage: "Fetch a URL and extract the readable page text.",
-  store_memory: "Store a fact in long-term memory.",
-  recall_memories: "Search long-term memory for relevant facts.",
-  screenshot: "Capture a screenshot of the desktop.",
-  read_screen: "Read what is currently visible on screen.",
-  click: "Click at a screen coordinate.",
-  type_text: "Type text into the focused window.",
-  press_key: "Press a key or key combination.",
-  list_windows: "List the open windows on this machine.",
-  focus_window: "Bring a window to the foreground.",
-  convert_file: "Convert a document between formats.",
-  open_application_tool: "Launch a desktop application.",
-  set_timer: "Set a timer or reminder that fires after a number of seconds.",
-  list_timers: "List the timers and reminders that are pending or already fired.",
-  cancel_timer: "Cancel a pending timer or reminder by its id.",
-  clipboard_read: "Read the text currently on the system clipboard.",
-  clipboard_write: "Put text on the system clipboard.",
-};
-
 export function simOpeners() {
   return {
     openers: [
@@ -711,15 +841,17 @@ export function simOpeners() {
 }
 
 /**
- * A conversational reply from SIM CORE when no provider key is reachable.
- * It answers like a person would (short, warm, honest) instead of pretending
- * to be a live language model.
+ * A conversational reply from SIM CORE when no language model is reachable.
+ *
+ * It answers like a person would (short, warm, in the user's own language)
+ * instead of pretending to be a live model or dumping JSON at the user.
  */
 export async function simChat(message: string, sessionId = "default"): Promise<ChatReply> {
   await simLoad();
-  const lowered = message.toLowerCase();
-  const capabilityHit = CAPABILITY_HINTS.some((h) => lowered.includes(h));
-  const memories = simMemorySearch(message).slice(0, 5);
+  const text = (message ?? "").trim();
+  const lang = detectLang(text);
+  const intent = detectIntent(text);
+  const memories = simMemorySearch(text).slice(0, 5);
 
   const remember = async (role: string, content: string) => {
     state.conversations = [
@@ -728,43 +860,96 @@ export async function simChat(message: string, sessionId = "default"): Promise<C
     ].slice(-200);
     await simSave();
   };
-  await remember("user", message);
+  await remember("user", text);
 
-  if (capabilityHit) {
-    const groups = simCapabilities();
-    const lines = [
-      "Main KHAN AI hoon - aap ka personal AI assistant. Abhi is installation par yeh sab kuch hai mere paas:",
-      "",
-      ...groups.map((g) => `- ${g.title}: ${g.description}`),
-      "",
-      `Total ${groups.length} agents aur ${groups.reduce((n, g) => n + g.tools.length, 0)} tools live hain. Bas normal baat mein likhiye, main khud plan bana kar kaam kar lunga.`,
-    ];
-    const reply = lines.join("\n");
+  const groups = simCapabilities();
+  const ctx = {
+    agents: groups.length,
+    tools: groups.reduce((n, g) => n + g.tools.length, 0),
+    memories: state.memories.length,
+    online: 0,
+  };
+
+  // A concrete request with a matching tool still gets the real tool result.
+  const tool = pickTool(text);
+  if (tool && intent !== "capabilities" && intent !== "whoAreYou") {
+    const result = toolResult(tool, text);
+    const reply = humanizeToolResult(tool, result, lang);
     await remember("assistant", reply);
     return { reply, provider: "offline-fallback", model: "rules-v1", memoriesUsed: memories.length };
   }
 
-  const tool = pickTool(message);
-  let reply: string;
-  if (tool) {
-    const result = toolResult(tool, message);
-    reply = `Ho gaya. Yeh raha result:\n${JSON.stringify(result, null, 2)}\n\n(Abhi SIM CORE chal raha hai - key bind karne par yeh kaam real LLM se hoga.)`;
-  } else {
-    reply = `Samajh gaya - "${message.trim()}".\n\nAbhi main SIM CORE par hoon (koi live AI provider key yahan nahi hai), isliye main yeh request plan karke seedha execute kar sakta hoon. Console tab se "Execute" dabao ya mujhe seedha kaam bolein - jaise "CPU check karo" ya "ek folder bana do".`;
-  }
+  const reply = conversationalReply(intent, lang, ctx, text);
   await remember("assistant", reply);
   return { reply, provider: "offline-fallback", model: "rules-v1", memoriesUsed: memories.length };
 }
 
-const CAPABILITY_HINTS = [
-  "what can you do",
-  "kya kar sakte",
-  "capabilities",
-  "who are you",
-  "features",
-  "tum kya",
-  "kaun ho",
-];
+/** A single tool result, written the way a person would say it out loud. */
+function humanizeToolResult(
+  tool: string,
+  result: Record<string, unknown>,
+  lang: Lang,
+): string {
+  const dev = lang === "hindi";
+  const hi = lang !== "english";
+  const t = (hinglish: string, hindi: string, english: string) =>
+    dev ? hindi : hi ? hinglish : english;
+
+  if (tool === "system_status") {
+    return t(
+      `System theek hai - CPU ${result.cpu_percent}%, RAM ${result.ram_percent}%, disk ${result.disk_percent}%. ${result.hostname} chal raha hai, koi dikkat nahi dikh rahi.`,
+      `सिस्टम ठीक है - CPU ${result.cpu_percent}%, RAM ${result.ram_percent}%, डिस्क ${result.disk_percent}%。 ${result.hostname} चल रहा है, कोई दिक्कत नहीं दिख रही।`,
+      `The machine is healthy - CPU ${result.cpu_percent}%, RAM ${result.ram_percent}%, disk ${result.disk_percent}%. ${result.hostname} is running fine, nothing looks off.`,
+    );
+  }
+  if (tool === "create_folder" || tool === "write_file") {
+    return t(
+      `Ho gaya - ${String(result.path)} bana diya.`,
+      `हो गया - ${String(result.path)} बना दिया।`,
+      `Done - created ${String(result.path)}.`,
+    );
+  }
+  if (tool === "list_directory") {
+    return t(
+      `${String(result.path)} me ${String(result.count ?? 0)} items mile.`,
+      `${String(result.path)} में ${String(result.count ?? 0)} items मिले।`,
+      `Found ${String(result.count ?? 0)} items in ${String(result.path)}.`,
+    );
+  }
+  if (tool === "search_files") {
+    return t(
+      `Search chal gaya - "${String(result.pattern)}" ke liye ${String(result.count ?? 0)} results.`,
+      `सर्च चल गया - "${String(result.pattern)}" के लिए ${String(result.count ?? 0)} results।`,
+      `Search done - ${String(result.count ?? 0)} results for "${String(result.pattern)}".`,
+    );
+  }
+  if (tool === "web_search") {
+    return t(
+      `Search kiya "${String(result.query)}" - par abhi is browser me network access nahi hai, isliye live sources nahi aa paye. Core connect karne pe asli results milenge.`,
+      `सर्च किया "${String(result.query)}" - पर अभी इस browser में नेटवर्क एक्सेस नहीं है, इसलिए लाइव सोर्स नहीं आ पाए। Core कनेक्ट करने पर असली results मिलेंगे।`,
+      `Searched "${String(result.query)}" - this browser has no network access yet, so live sources couldn't load. Connect the core for real results.`,
+    );
+  }
+  if (tool === "run_command") {
+    return t(
+      `Command chal gaya - "${String(result.command)}". Output mil gaya, par SIM core sirf report kar raha hai.`,
+      `कमांड चला - "${String(result.command)}"। आउटपुट मिल गया, पर SIM core अभी सिर्फ़ रिपोर्ट कर रहा है।`,
+      `Ran "${String(result.command)}" - output captured. The SIM core is only reporting it for now.`,
+    );
+  }
+  if (tool === "set_timer") {
+    return t(
+      `Reminder laga diya - ${String(result.label)}, ${String(result.seconds)} seconds baad fire hoga.`,
+      `रिमाइंडर लगा दिया - ${String(result.label)}, ${String(result.seconds)} सेकंड बाद फायर होगा।`,
+      `Reminder set - ${String(result.label)} fires in ${String(result.seconds)} seconds.`,
+    );
+  }
+  return t(
+    "Ho gaya - kaam kar diya.",
+    "हो गया - काम कर दिया।",
+    "Done - that's handled.",
+  );
+}
 
 export function simRawKey(name: string): string {
   return state.keys[name] ?? "";
@@ -814,6 +999,7 @@ export async function simResolveApproval(id: number, approved: boolean) {
   await simLoad();
   const row = state.approvals.find((a) => a.id === id);
   state.approvals = state.approvals.filter((a) => a.id !== id);
+  approvalDecisions.set(id, approved);
   await simSave();
   return {
     approval: row,
@@ -831,16 +1017,13 @@ export async function simSelfImprovement() {
         {
           issue: "Repeated failure on the same instruction pattern",
           occurrences: failed,
-          suggestion: "Add a retry branch for the failing agent before reporting the error.",
+          suggestion:
+            "Add a retry branch for the failing agent before reporting the error.",
         },
       ]
     : [];
   return {
-    analysis: {
-      failed_tasks: failed,
-      error_events: failed,
-      patterns,
-    },
+    analysis: { failed_tasks: failed, error_events: failed, patterns },
     improvements: state.improvements,
   };
 }
@@ -851,7 +1034,8 @@ export async function simAnalyzeFailures() {
     {
       id: Date.now(),
       source: "self_improvement",
-      content: "Route file-system requests to the file agent before the orchestrator retries them.",
+      content:
+        "Route file-system requests to the file agent before the orchestrator retries them.",
     },
     ...state.improvements,
   ];

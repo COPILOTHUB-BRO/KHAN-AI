@@ -62,7 +62,12 @@ export interface VoiceStatus {
   native_stt?: boolean;
   wake_word_supported?: boolean;
   edge?: { configured?: boolean; voice?: string; voices?: number };
-  gemini?: { configured?: boolean; voice_id?: string; model?: string; stt_model?: string };
+  gemini?: {
+    configured?: boolean;
+    voice_id?: string;
+    model?: string;
+    stt_model?: string;
+  };
 }
 
 export interface ProviderCard {
@@ -136,4 +141,29 @@ export interface TimerRow {
   due_at: string;
   status: "pending" | "fired" | "cancelled";
   remaining_seconds?: number;
+}
+
+export interface RoomMessage {
+  id: number;
+  room_id: string;
+  author: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+  provider?: string;
+  model?: string;
+}
+
+export interface RoomPresence {
+  room: string;
+  online: number;
+  event_subscribers: number;
+  members: { id: string; last_seen: number }[];
+}
+
+export interface RoomInfo {
+  id: string;
+  title: string;
+  description: string;
+  online: number;
 }
